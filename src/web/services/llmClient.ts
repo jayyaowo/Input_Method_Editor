@@ -12,6 +12,11 @@ export const cloudDisambiguateClient: CloudDisambiguator = async (
   request: DisambiguationRequest,
   signal?: AbortSignal
 ): Promise<DisambiguationResponse> => {
+  // Static GitHub Pages hosting has no backend proxy; fall back cleanly to Layer 2 local heuristics
+  if (typeof window !== 'undefined' && window.location.hostname.endsWith('.github.io')) {
+    throw new Error('STATIC_HOST_NO_PROXY');
+  }
+
   const response = await fetch('/api/disambiguate', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
