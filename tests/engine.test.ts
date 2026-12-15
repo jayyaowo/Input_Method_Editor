@@ -135,4 +135,31 @@ describe('IMEStateMachine (Core Engine)', () => {
     expect(engine.getState().committedText).toBe('ai ');
     expect(engine.getState().lastCommittedToken?.language).toBe('en');
   });
+
+  it('auto-segments continuous Chinese -> English typing without requiring Space/Enter in between', () => {
+    const engine = new IMEStateMachine({ storage: new MemoryStorageAdapter() });
+
+    // Type "1; ji3fix 5k4ek7bug" + Enter continuously without Space after Chinese!
+    typeKeys(engine, [
+      '1', ';', ' ', 'j', 'i', '3',
+      'f', 'i', 'x', ' ',
+      '5', 'k', '4', 'e', 'k', '7',
+      'b', 'u', 'g', 'Enter',
+    ]);
+    expect(engine.getState().committedText).toBe('幫我fix 這個bug');
+  });
+
+  it('preserves converted Chinese prefix and provides homophone candidates during multi-syllable input', () => {
+    const engine = new IMEStateMachine({ storage: new MemoryStorageAdapter() });
+
+    // Type "su3cl" (ㄋㄧˇ + ㄏㄠ incomplete): preedit should show "你ㄏㄠ", not revert to pure Bopomofo
+    typeKeys(engine, ['s', 'u', '3', 'c', 'l']);
+    expect(engine.getState().preeditText).toBe('你ㄏㄠ');
+    expect(engine.getState().candidates.length).toBeGreaterThan(0);
+
+    // Complete with "3" -> "你好" + homophone alternatives
+    engine.processKey({ key: '3' });
+    expect(engine.getState().preeditText).toBe('你好');
+    expect(engine.getState().candidates.length).toBeGreaterThan(1);
+  });
 });

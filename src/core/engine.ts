@@ -312,9 +312,14 @@ export class IMEStateMachine {
       return { state: this.getState(), consumed: false, shouldQueryCloud: false };
     }
 
+    const wasSelecting = this.state.isSelectingCandidate;
     this.state.isSelectingCandidate = true;
     const len = this.state.candidates.length;
-    this.state.selectedCandidateIndex = (this.state.selectedCandidateIndex + delta + len) % len;
+    if (!wasSelecting && delta > 0 && len > 1) {
+      this.state.selectedCandidateIndex = 1;
+    } else {
+      this.state.selectedCandidateIndex = (this.state.selectedCandidateIndex + delta + len) % len;
+    }
     this.updatePreeditFromSelectedCandidate();
 
     return { state: this.getState(), consumed: true, shouldQueryCloud: false };
@@ -359,6 +364,15 @@ export class IMEStateMachine {
     const nextCheck = this.validator.validate(candidateBuffer);
 
     if (nextCheck.status === 'INVALID_BOPOMOFO') {
+      // Check if there is an already-completed Chinese prefix before the incomplete trailing syllable
+      const split = this.findCompletedChinesePrefix(this.state.rawBuffer);
+      if (split) {
+        this.commitChinesePrefix(split.completedPrefix);
+        this.state.rawBuffer = split.remainder;
+        this.state.activeLanguage = 'en';
+        return this.commitCurrentBuffer({ appendSpaceForEn: true });
+      }
+
       // Cannot form a valid Tone 1 syllable -> commit as English with trailing space
       this.state.activeLanguage = 'en';
       return this.commitCurrentBuffer({ appendSpaceForEn: true });
@@ -380,9 +394,121 @@ export class IMEStateMachine {
 
   private handleCharacter(char: string): ProcessKeyResult {
     this.state.isSelectingCandidate = false;
-    this.state.rawBuffer += char;
+    const nextBuffer = `${this.state.rawBuffer}${char}`;
+
+    // Auto-segmentation for seamless mixed Chinese -> English typing:
+    // If appending `char` breaks Bopomofo validity, check whether the existing buffer
+    // starts with completed Chinese syllables. If so, auto-commit the completed Chinese
+    // prefix and start a fresh buffer with the remaining English tail + `char`.
+    if (this.state.rawBuffer.length > 0 && !this.state.isLanguageLockedByUser) {
+      const nextCheck = this.validator.validate(nextBuffer);
+      if (nextCheck.status === 'INVALID_BOPOMOFO') {
+        const split = this.findCompletedChinesePrefix(this.state.rawBuffer);
+        if (split) {
+          const committedPrefix = this.commitChinesePrefix(split.completedPrefix);
+          const newBuffer = `${split.remainder}${char}`;
+
+          // If `char` is standalone non-word punctuation (e.g. '?', '!', ':') with no remainder,
+          // append it directly after committing Chinese.
+          if (split.remainder.length === 0 && !/[a-zA-Z0-9]/.test(char)) {
+            this.state.committedText += char;
+            this.state.lastCommittedToken = committedPrefix;
+            return {
+              state: this.getState(),
+              consumed: true,
+              shouldQueryCloud: false,
+              committedNow: committedPrefix,
+            };
+          }
+
+          this.state.rawBuffer = newBuffer;
+          const shouldQueryCloud = this.reevaluateBuffer();
+          return {
+            state: this.getState(),
+            consumed: true,
+            shouldQueryCloud,
+            committedNow: committedPrefix,
+          };
+        }
+      }
+    }
+
+    this.state.rawBuffer = nextBuffer;
     const shouldQueryCloud = this.reevaluateBuffer();
     return { state: this.getState(), consumed: true, shouldQueryCloud };
+  }
+
+  /**
+   * Finds the longest completed Bopomofo prefix within `buffer` when `buffer` currently
+   * represents Chinese syllables (optionally followed by an incomplete syllable that is
+   * turning into an English word, e.g. "1; ji3f" + "i" -> completed "1; ji3", remainder "f").
+   */
+  private findCompletedChinesePrefix(
+    buffer: string
+  ): { completedPrefix: string; remainder: string } | null {
+    const currentCheck = this.validator.validate(buffer);
+    if (currentCheck.status === 'INVALID_BOPOMOFO' || currentCheck.syllables.length === 0) {
+      return null;
+    }
+
+    // Collect all leading syllables that already have a tone
+    const completedSyllables = [];
+    for (const syl of currentCheck.syllables) {
+      if (syl.tone) {
+        completedSyllables.push(syl);
+      } else {
+        break;
+      }
+    }
+
+    if (completedSyllables.length === 0) {
+      return null;
+    }
+
+    const completedPrefix = completedSyllables.map((s) => s.rawKeys).join('');
+    const remainder = buffer.slice(completedPrefix.length);
+
+    // Ensure the completed prefix itself is actually intended as Chinese
+    const prefixCheck = this.validator.validate(completedPrefix);
+    const { score } = this.scorer.scoreSync({
+      rawKeys: completedPrefix,
+      structureCheck: prefixCheck,
+      previousLanguage: this.state.lastCommittedToken?.language,
+      contextBefore: this.state.committedText,
+    });
+
+    if (score.recommended !== 'zh') {
+      return null;
+    }
+
+    return { completedPrefix, remainder };
+  }
+
+  private commitChinesePrefix(completedPrefix: string): CommittedToken {
+    const check = this.validator.validate(completedPrefix);
+    const candidates = this.userCache.rankZhCandidates(
+      this.dictionary.lookupZhBySyllables(check.syllables)
+    );
+    const outputText =
+      candidates.length > 0
+        ? candidates[0].text
+        : check.syllables.map(formatSyllableWithTone).join('');
+
+    const startIndex = this.state.committedText.length;
+    this.state.committedText += outputText;
+    const endIndex = this.state.committedText.length;
+
+    const token: CommittedToken = {
+      rawKeys: completedPrefix,
+      outputText,
+      language: 'zh',
+      startIndex,
+      endIndex,
+    };
+
+    this.state.lastCommittedToken = token;
+    this.clearComposition();
+    return token;
   }
 
   private reevaluateBuffer(): boolean {
@@ -458,16 +584,22 @@ export class IMEStateMachine {
       return;
     }
 
-    // For incomplete Bopomofo prefixes, show Bopomofo symbols in preedit until tone is entered,
+    // For incomplete Bopomofo prefixes, show converted Chinese for already-completed
+    // leading syllables + Bopomofo symbols for the trailing incomplete syllable,
     // unless the user is explicitly navigating candidates.
     if (
       this.state.activeLanguage === 'zh' &&
       this.state.structureCheck?.status === 'VALID_PREFIX' &&
       !this.state.isSelectingCandidate
     ) {
-      this.state.preeditText = this.state.structureCheck.syllables
-        .map(formatSyllableWithTone)
-        .join('');
+      const syllables = this.state.structureCheck.syllables;
+      if (syllables.length > 1) {
+        const completedText = this.dictionary.segmentBestZh(syllables.slice(0, -1)).text;
+        const trailingBopomofo = formatSyllableWithTone(syllables[syllables.length - 1]);
+        this.state.preeditText = `${completedText}${trailingBopomofo}`;
+      } else {
+        this.state.preeditText = syllables.map(formatSyllableWithTone).join('');
+      }
       return;
     }
 
@@ -494,7 +626,10 @@ export class IMEStateMachine {
       outputText = chosen ? chosen.text : this.state.preeditText;
 
       if (options?.recordZhSelection && chosen?.bopomofo) {
-        this.userCache.recordZhSelection(chosen.bopomofo, chosen.text);
+        // Record homophone selection for the chosen word or trailing syllable character
+        const targetText =
+          chosen.bopomofo.includes(' ') ? chosen.text : chosen.text.slice(-1);
+        this.userCache.recordZhSelection(chosen.bopomofo, targetText);
       }
     }
 

@@ -26,6 +26,10 @@ export function CandidateBar({
           {state.isLanguageLockedByUser ? ' 🔒' : ''}
         </span>
 
+        {state.isSelectingCandidate && (
+          <span className="status-pill status-valid_complete">選字中 (1-9 / Enter)</span>
+        )}
+
         {hasBuffer ? (
           <div className="candidate-list" role="listbox" aria-label="候選字詞">
             {state.candidates.map((cand, idx) => {

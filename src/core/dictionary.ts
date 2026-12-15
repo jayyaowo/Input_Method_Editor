@@ -9,6 +9,7 @@ export interface DictionaryOptions {
 }
 
 const MAX_FREQ = 10000;
+const MAX_PHRASE_LEN = 4;
 
 export class LocalDictionary {
   private readonly zhMap: Map<string, ZhDictionaryEntry[]>;
@@ -61,6 +62,50 @@ export class LocalDictionary {
     return this.zhMap.get(bopomofoKey) ?? [];
   }
 
+  /**
+   * Greedy longest-match phrase segmentation for a sequence of complete Bopomofo syllables.
+   * E.g. [ㄐㄧㄣˉ, ㄊㄧㄢˉ, ㄊㄧㄢˉ, ㄑㄧˋ] -> "今天天氣".
+   */
+  public segmentBestZh(syllables: BopomofoSyllable[]): { text: string; avgFreq: number } {
+    if (syllables.length === 0) {
+      return { text: '', avgFreq: 0 };
+    }
+
+    const keys = syllables.map(formatSyllableWithTone);
+    const parts: string[] = [];
+    let freqSum = 0;
+    let count = 0;
+    let i = 0;
+
+    while (i < keys.length) {
+      let matched = false;
+      const maxLen = Math.min(MAX_PHRASE_LEN, keys.length - i);
+
+      for (let len = maxLen; len >= 1; len--) {
+        const subKey = keys.slice(i, i + len).join(' ');
+        const entries = this.zhMap.get(subKey);
+        if (entries && entries.length > 0) {
+          parts.push(entries[0].text);
+          freqSum += entries[0].freq;
+          count++;
+          i += len;
+          matched = true;
+          break;
+        }
+      }
+
+      if (!matched) {
+        parts.push(keys[i]);
+        i++;
+      }
+    }
+
+    return {
+      text: parts.join(''),
+      avgFreq: count > 0 ? Math.round(freqSum / count) : 0,
+    };
+  }
+
   public lookupZhBySyllables(syllables: BopomofoSyllable[], limit = 9): CandidateItem[] {
     if (syllables.length === 0) {
       return [];
@@ -69,7 +114,7 @@ export class LocalDictionary {
     const last = syllables[syllables.length - 1];
     const isComplete = Boolean(last.tone);
 
-    // 1. Exact full sequence match (handles single syllable and multi-syllable phrases)
+    // 1. Complete syllables (1 or more)
     if (isComplete) {
       const fullKey = syllables.map(formatSyllableWithTone).join(' ');
       const exactEntries = this.zhMap.get(fullKey);
@@ -90,31 +135,37 @@ export class LocalDictionary {
         }
       }
 
-      // 2. Fallback composition for multi-syllable input not stored as a phrase
+      // 2. Multi-syllable segmentation + homophone expansion for the trailing syllable
       if (syllables.length > 1) {
-        const composedChars: string[] = [];
-        let minFreq = MAX_FREQ;
-        let allMatched = true;
-
-        for (const syl of syllables) {
-          const singleEntries = this.zhMap.get(formatSyllableWithTone(syl));
-          if (!singleEntries || singleEntries.length === 0) {
-            allMatched = false;
-            break;
-          }
-          composedChars.push(singleEntries[0].text);
-          minFreq = Math.min(minFreq, singleEntries[0].freq);
+        const segmented = this.segmentBestZh(syllables);
+        if (segmented.text && !seen.has(segmented.text)) {
+          seen.add(segmented.text);
+          results.push({
+            text: segmented.text,
+            bopomofo: fullKey,
+            language: 'zh',
+            score: Math.min(1, (segmented.avgFreq * 0.95) / MAX_FREQ),
+          });
         }
 
-        if (allMatched) {
-          const composedText = composedChars.join('');
-          if (!seen.has(composedText)) {
-            seen.add(composedText);
+        // Expand homophone options for the last syllable so users can pick homophones in multi-syllable input
+        const prefixSyllables = syllables.slice(0, -1);
+        const prefixText = this.segmentBestZh(prefixSyllables).text;
+        const lastKey = formatSyllableWithTone(last);
+        const lastEntries = this.zhMap.get(lastKey) ?? [];
+
+        for (const entry of lastEntries) {
+          if (results.length >= limit) {
+            break;
+          }
+          const combined = `${prefixText}${entry.text}`;
+          if (!seen.has(combined)) {
+            seen.add(combined);
             results.push({
-              text: composedText,
-              bopomofo: fullKey,
+              text: combined,
+              bopomofo: lastKey,
               language: 'zh',
-              score: Math.min(1, (minFreq * 0.9) / MAX_FREQ),
+              score: Math.min(1, (entry.freq * 0.85) / MAX_FREQ),
             });
           }
         }
@@ -123,31 +174,30 @@ export class LocalDictionary {
       return results.slice(0, limit);
     }
 
-    // 3. Incomplete single-syllable prefix preview (matches across all tones)
-    if (syllables.length === 1) {
-      const base = formatSyllableBase(last);
-      const baseMatches = this.zhByBase.get(base) ?? [];
-      const results: CandidateItem[] = [];
-      const seen = new Set<string>();
+    // 3. Incomplete trailing syllable (prefix preview across all tones)
+    const completedPrefix = syllables.length > 1 ? this.segmentBestZh(syllables.slice(0, -1)).text : '';
+    const base = formatSyllableBase(last);
+    const baseMatches = this.zhByBase.get(base) ?? [];
+    const results: CandidateItem[] = [];
+    const seen = new Set<string>();
 
-      for (const item of baseMatches) {
-        if (!seen.has(item.entry.text)) {
-          seen.add(item.entry.text);
-          results.push({
-            text: item.entry.text,
-            bopomofo: item.bopomofo,
-            language: 'zh',
-            score: Math.min(1, item.entry.freq / MAX_FREQ),
-          });
-          if (results.length >= limit) {
-            break;
-          }
+    for (const item of baseMatches) {
+      const text = `${completedPrefix}${item.entry.text}`;
+      if (!seen.has(text)) {
+        seen.add(text);
+        results.push({
+          text,
+          bopomofo: item.bopomofo,
+          language: 'zh',
+          score: Math.min(1, item.entry.freq / MAX_FREQ),
+        });
+        if (results.length >= limit) {
+          break;
         }
       }
-      return results;
     }
 
-    return [];
+    return results;
   }
 
   public getZhTopFrequency(syllables: BopomofoSyllable[]): number {
