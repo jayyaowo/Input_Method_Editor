@@ -10,6 +10,14 @@ export interface DictionaryOptions {
 
 const MAX_FREQ = 10000;
 const MAX_PHRASE_LEN = 4;
+const DEFAULT_CANDIDATE_LIMIT = 36;
+
+const PHRASE_LEN_BONUS: Readonly<Record<number, number>> = {
+  1: 0,
+  2: 0.45,
+  3: 0.85,
+  4: 1.25,
+};
 
 export class LocalDictionary {
   private readonly zhMap: Map<string, ZhDictionaryEntry[]>;
@@ -63,50 +71,251 @@ export class LocalDictionary {
   }
 
   /**
-   * Greedy longest-match phrase segmentation for a sequence of complete Bopomofo syllables.
-   * E.g. [ㄐㄧㄣˉ, ㄊㄧㄢˉ, ㄊㄧㄢˉ, ㄑㄧˋ] -> "今天天氣".
+   * Dynamic Programming (Viterbi maximum log-frequency path) phrase segmentation for a
+   * sequence of complete Bopomofo syllables, optionally respecting user-pinned overrides
+   * (e.g., when user moves Left/Right inside preedit to pick a specific character/word at index i).
    */
-  public segmentBestZh(syllables: BopomofoSyllable[]): { text: string; avgFreq: number } {
-    if (syllables.length === 0) {
-      return { text: '', avgFreq: 0 };
+  public segmentBestZh(
+    syllables: BopomofoSyllable[],
+    pinnedOverrides?: ReadonlyMap<number, { text: string; spanLength: number }>
+  ): { text: string; avgFreq: number; charBySyllable: string[] } {
+    const n = syllables.length;
+    if (n === 0) {
+      return { text: '', avgFreq: 0, charBySyllable: [] };
     }
 
-    const keys = syllables.map(formatSyllableWithTone);
-    const parts: string[] = [];
-    let freqSum = 0;
-    let count = 0;
-    let i = 0;
+    // If user pinned specific syllable spans, split around pinned spans and DP-segment free ranges
+    if (pinnedOverrides && pinnedOverrides.size > 0) {
+      const parts: string[] = [];
+      const charBySyllable: string[] = [];
+      let freqSum = 0;
+      let freqCount = 0;
+      let idx = 0;
 
-    while (i < keys.length) {
-      let matched = false;
-      const maxLen = Math.min(MAX_PHRASE_LEN, keys.length - i);
+      while (idx < n) {
+        const pin = pinnedOverrides.get(idx);
+        if (pin && pin.spanLength >= 1 && idx + pin.spanLength <= n) {
+          parts.push(pin.text);
+          const chars = Array.from(pin.text);
+          for (let k = 0; k < pin.spanLength; k++) {
+            charBySyllable.push(chars[k] ?? pin.text);
+          }
+          freqSum += 9000 * pin.spanLength;
+          freqCount += pin.spanLength;
+          idx += pin.spanLength;
+          continue;
+        }
 
-      for (let len = maxLen; len >= 1; len--) {
-        const subKey = keys.slice(i, i + len).join(' ');
-        const entries = this.zhMap.get(subKey);
-        if (entries && entries.length > 0) {
-          parts.push(entries[0].text);
-          freqSum += entries[0].freq;
-          count++;
-          i += len;
-          matched = true;
-          break;
+        // Collect contiguous unpinned completed syllables
+        let nextPin = idx;
+        while (nextPin < n && !pinnedOverrides.has(nextPin) && syllables[nextPin].tone) {
+          nextPin++;
+        }
+
+        if (nextPin > idx) {
+          const sub = this.segmentBestZh(syllables.slice(idx, nextPin));
+          parts.push(sub.text);
+          charBySyllable.push(...sub.charBySyllable);
+          freqSum += sub.avgFreq * (nextPin - idx);
+          freqCount += nextPin - idx;
+          idx = nextPin;
+        } else {
+          // Incomplete trailing syllable without tone
+          const rawSym = formatSyllableWithTone(syllables[idx]);
+          parts.push(rawSym);
+          charBySyllable.push(rawSym);
+          idx++;
         }
       }
 
-      if (!matched) {
-        parts.push(keys[i]);
-        i++;
+      return {
+        text: parts.join(''),
+        avgFreq: freqCount > 0 ? Math.round(freqSum / freqCount) : 0,
+        charBySyllable,
+      };
+    }
+
+    const keys = syllables.map(formatSyllableWithTone);
+    const dpScore = new Array<number>(n + 1).fill(-Infinity);
+    const dpPrev = new Array<number>(n + 1).fill(0);
+    const dpText = new Array<string>(n + 1).fill('');
+    const dpFreq = new Array<number>(n + 1).fill(0);
+
+    dpScore[0] = 0;
+
+    for (let end = 1; end <= n; end++) {
+      const maxLen = Math.min(MAX_PHRASE_LEN, end);
+      for (let len = 1; len <= maxLen; len++) {
+        const start = end - len;
+        if (dpScore[start] === -Infinity) {
+          continue;
+        }
+
+        const subKey = keys.slice(start, end).join(' ');
+        const entries = this.zhMap.get(subKey);
+
+        if (entries && entries.length > 0) {
+          const top = entries[0];
+          const normProb = Math.max(1e-4, top.freq / MAX_FREQ);
+          const stepScore = len * Math.log(normProb) + (PHRASE_LEN_BONUS[len] ?? 0);
+          const candidateScore = dpScore[start] + stepScore;
+
+          if (candidateScore > dpScore[end]) {
+            dpScore[end] = candidateScore;
+            dpPrev[end] = start;
+            dpText[end] = top.text;
+            dpFreq[end] = top.freq;
+          }
+        } else if (len === 1) {
+          const fallbackScore = dpScore[start] + Math.log(1e-4);
+          if (fallbackScore > dpScore[end]) {
+            dpScore[end] = fallbackScore;
+            dpPrev[end] = start;
+            dpText[end] = keys[start];
+            dpFreq[end] = 0;
+          }
+        }
+      }
+    }
+
+    const segments: { text: string; len: number }[] = [];
+    let weightedFreqSum = 0;
+    let totalSyllablesMatched = 0;
+    let cur = n;
+
+    while (cur > 0) {
+      const prev = dpPrev[cur];
+      const len = cur - prev;
+      segments.push({ text: dpText[cur], len });
+      if (dpFreq[cur] > 0) {
+        weightedFreqSum += dpFreq[cur] * len;
+        totalSyllablesMatched += len;
+      }
+      cur = prev;
+    }
+
+    segments.reverse();
+
+    const charBySyllable: string[] = [];
+    for (const seg of segments) {
+      if (seg.len === 1) {
+        charBySyllable.push(seg.text);
+      } else {
+        const chars = Array.from(seg.text);
+        for (let k = 0; k < seg.len; k++) {
+          charBySyllable.push(chars[k] ?? seg.text);
+        }
       }
     }
 
     return {
-      text: parts.join(''),
-      avgFreq: count > 0 ? Math.round(freqSum / count) : 0,
+      text: segments.map((s) => s.text).join(''),
+      avgFreq:
+        totalSyllablesMatched > 0
+          ? Math.round(weightedFreqSum / totalSyllablesMatched)
+          : 0,
+      charBySyllable,
     };
   }
 
-  public lookupZhBySyllables(syllables: BopomofoSyllable[], limit = 9): CandidateItem[] {
+  /**
+   * Looks up multi-character phrase & single-character homophone candidates starting at
+   * `targetIndex` within `syllables` (for Left/Right per-character editing inside preedit).
+   */
+  public lookupZhAtSyllableIndex(
+    syllables: BopomofoSyllable[],
+    targetIndex: number,
+    limit = DEFAULT_CANDIDATE_LIMIT
+  ): CandidateItem[] {
+    if (targetIndex < 0 || targetIndex >= syllables.length) {
+      return [];
+    }
+
+    const target = syllables[targetIndex];
+    const results: CandidateItem[] = [];
+    const seen = new Set<string>();
+
+    if (!target.tone) {
+      const base = formatSyllableBase(target);
+      const baseMatches = this.zhByBase.get(base) ?? [];
+      for (const item of baseMatches) {
+        if (!seen.has(item.entry.text)) {
+          seen.add(item.entry.text);
+          results.push({
+            text: item.entry.text,
+            memoryText: item.entry.text,
+            bopomofo: item.bopomofo,
+            spanLength: 1,
+            language: 'zh',
+            score: Math.min(1, item.entry.freq / MAX_FREQ),
+          });
+          if (results.length >= limit) {
+            break;
+          }
+        }
+      }
+      return results;
+    }
+
+    // 1. Multi-syllable phrases starting at targetIndex (longest first: 4 -> 2)
+    let maxCompletedLen = 0;
+    while (
+      targetIndex + maxCompletedLen < syllables.length &&
+      maxCompletedLen < MAX_PHRASE_LEN &&
+      Boolean(syllables[targetIndex + maxCompletedLen].tone)
+    ) {
+      maxCompletedLen++;
+    }
+
+    for (let len = maxCompletedLen; len >= 2; len--) {
+      const subKey = syllables
+        .slice(targetIndex, targetIndex + len)
+        .map(formatSyllableWithTone)
+        .join(' ');
+      const entries = this.zhMap.get(subKey) ?? [];
+      for (const entry of entries) {
+        if (!seen.has(entry.text)) {
+          seen.add(entry.text);
+          results.push({
+            text: entry.text,
+            memoryText: entry.text,
+            bopomofo: subKey,
+            spanLength: len,
+            language: 'zh',
+            score: Math.min(1, entry.freq / MAX_FREQ),
+          });
+        }
+      }
+    }
+
+    // 2. Single-character homophones at targetIndex
+    const singleKey = formatSyllableWithTone(target);
+    const singleEntries = this.zhMap.get(singleKey) ?? [];
+    for (const entry of singleEntries) {
+      if (!seen.has(entry.text)) {
+        seen.add(entry.text);
+        results.push({
+          text: entry.text,
+          memoryText: entry.text,
+          bopomofo: singleKey,
+          spanLength: 1,
+          language: 'zh',
+          score: Math.min(1, (entry.freq * 0.92) / MAX_FREQ),
+        });
+        if (results.length >= limit) {
+          break;
+        }
+      }
+    }
+
+    return results.slice(0, limit);
+  }
+
+  public lookupZhBySyllables(
+    syllables: BopomofoSyllable[],
+    limit = DEFAULT_CANDIDATE_LIMIT,
+    pinnedOverrides?: ReadonlyMap<number, { text: string; spanLength: number }>
+  ): CandidateItem[] {
     if (syllables.length === 0) {
       return [];
     }
@@ -117,16 +326,32 @@ export class LocalDictionary {
     // 1. Complete syllables (1 or more)
     if (isComplete) {
       const fullKey = syllables.map(formatSyllableWithTone).join(' ');
-      const exactEntries = this.zhMap.get(fullKey);
       const results: CandidateItem[] = [];
       const seen = new Set<string>();
 
+      // If user has pinned overrides on some syllables, place the pinned DP segmentation first
+      if (pinnedOverrides && pinnedOverrides.size > 0) {
+        const pinnedSeg = this.segmentBestZh(syllables, pinnedOverrides);
+        if (pinnedSeg.text) {
+          seen.add(pinnedSeg.text);
+          results.push({
+            text: pinnedSeg.text,
+            memoryText: pinnedSeg.text,
+            bopomofo: fullKey,
+            language: 'zh',
+            score: 1,
+          });
+        }
+      }
+
+      const exactEntries = this.zhMap.get(fullKey);
       if (exactEntries) {
         for (const e of exactEntries) {
           if (!seen.has(e.text)) {
             seen.add(e.text);
             results.push({
               text: e.text,
+              memoryText: e.text,
               bopomofo: fullKey,
               language: 'zh',
               score: Math.min(1, e.freq / MAX_FREQ),
@@ -135,38 +360,42 @@ export class LocalDictionary {
         }
       }
 
-      // 2. Multi-syllable segmentation + homophone expansion for the trailing syllable
+      // 2. Multi-syllable DP segmentation + homophone expansion for the trailing syllable
       if (syllables.length > 1) {
-        const segmented = this.segmentBestZh(syllables);
+        const segmented = this.segmentBestZh(syllables, pinnedOverrides);
         if (segmented.text && !seen.has(segmented.text)) {
           seen.add(segmented.text);
           results.push({
             text: segmented.text,
+            memoryText: segmented.text,
             bopomofo: fullKey,
             language: 'zh',
             score: Math.min(1, (segmented.avgFreq * 0.95) / MAX_FREQ),
           });
         }
 
-        // Expand homophone options for the last syllable so users can pick homophones in multi-syllable input
-        const prefixSyllables = syllables.slice(0, -1);
-        const prefixText = this.segmentBestZh(prefixSyllables).text;
-        const lastKey = formatSyllableWithTone(last);
-        const lastEntries = this.zhMap.get(lastKey) ?? [];
+        // Expand homophone options for the last syllable (unless last syllable itself is pinned)
+        if (!pinnedOverrides?.has(syllables.length - 1)) {
+          const prefixSyllables = syllables.slice(0, -1);
+          const prefixText = this.segmentBestZh(prefixSyllables, pinnedOverrides).text;
+          const lastKey = formatSyllableWithTone(last);
+          const lastEntries = this.zhMap.get(lastKey) ?? [];
 
-        for (const entry of lastEntries) {
-          if (results.length >= limit) {
-            break;
-          }
-          const combined = `${prefixText}${entry.text}`;
-          if (!seen.has(combined)) {
-            seen.add(combined);
-            results.push({
-              text: combined,
-              bopomofo: lastKey,
-              language: 'zh',
-              score: Math.min(1, (entry.freq * 0.85) / MAX_FREQ),
-            });
+          for (const entry of lastEntries) {
+            if (results.length >= limit) {
+              break;
+            }
+            const combined = `${prefixText}${entry.text}`;
+            if (!seen.has(combined)) {
+              seen.add(combined);
+              results.push({
+                text: combined,
+                memoryText: entry.text, // <-- Exact single char for Layer 1.5 homophone memory!
+                bopomofo: lastKey,
+                language: 'zh',
+                score: Math.min(1, (entry.freq * 0.85) / MAX_FREQ),
+              });
+            }
           }
         }
       }
@@ -175,7 +404,10 @@ export class LocalDictionary {
     }
 
     // 3. Incomplete trailing syllable (prefix preview across all tones)
-    const completedPrefix = syllables.length > 1 ? this.segmentBestZh(syllables.slice(0, -1)).text : '';
+    const completedPrefix =
+      syllables.length > 1
+        ? this.segmentBestZh(syllables.slice(0, -1), pinnedOverrides).text
+        : '';
     const base = formatSyllableBase(last);
     const baseMatches = this.zhByBase.get(base) ?? [];
     const results: CandidateItem[] = [];
@@ -187,6 +419,7 @@ export class LocalDictionary {
         seen.add(text);
         results.push({
           text,
+          memoryText: item.entry.text,
           bopomofo: item.bopomofo,
           language: 'zh',
           score: Math.min(1, item.entry.freq / MAX_FREQ),

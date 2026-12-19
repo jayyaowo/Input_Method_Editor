@@ -157,4 +157,26 @@ describe('LocalDictionary & Layer 2 HybridScorer', () => {
     expect(score.source).toBe('fallback_timeout');
     expect(score.recommended).toBe('zh');
   });
+
+  it('resolves Chinese word segmentation ambiguity via DP Viterbi instead of left-to-right greedy match', () => {
+    // Greedy longest-match from left to right would pick 3-char "研究生" + 1-char "命" ("研究生命" split 3+1),
+    // whereas DP Viterbi picks balanced 2+2 high-frequency "研究" + "生命" (with distinct characters to prove split choice).
+    const customDict = new LocalDictionary({
+      zhDict: {
+        'ㄧㄢˊ ㄐㄧㄡˋ ㄕㄥˉ': [{ text: '研舊生', freq: 5200 }],
+        'ㄇㄧㄥˋ': [{ text: '命', freq: 1800 }],
+        'ㄧㄢˊ ㄐㄧㄡˋ': [{ text: '研究', freq: 9200 }],
+        'ㄕㄥˉ ㄇㄧㄥˋ': [{ text: '生命', freq: 9100 }],
+      },
+      enDict: { i: 9900 },
+    });
+
+    // DaChen keys: ㄧㄢˊ(u06) ㄐㄧㄡˋ(ru.4) ㄕㄥˉ(g/ ) ㄇㄧㄥˋ(au/4)
+    const parsed = validator.validate('u06ru.4g/ au/4');
+    expect(parsed.status).toBe('VALID_COMPLETE');
+    expect(parsed.syllables).toHaveLength(4);
+
+    const segmented = customDict.segmentBestZh(parsed.syllables);
+    expect(segmented.text).toBe('研究生命');
+  });
 });

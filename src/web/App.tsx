@@ -98,11 +98,41 @@ export function App() {
     [cancelPendingCloud, syncFromEngine]
   );
 
+  const handleChangePage = useCallback(
+    (delta: -1 | 1) => {
+      engineRef.current!.changeCandidatePage(delta);
+      syncFromEngine();
+    },
+    [syncFromEngine]
+  );
+
   const handleToggleLanguage = useCallback(() => {
     cancelPendingCloud();
     engineRef.current!.processKey({ key: 'Tab' });
     syncFromEngine();
   }, [cancelPendingCloud, syncFromEngine]);
+
+  const handleSetSelection = useCallback(
+    (start: number, end: number) => {
+      engineRef.current!.setSelection(start, end);
+      syncFromEngine();
+    },
+    [syncFromEngine]
+  );
+
+  const handleInsertText = useCallback(
+    (text: string) => {
+      cancelPendingCloud();
+      engineRef.current!.insertText(text);
+      syncFromEngine();
+    },
+    [cancelPendingCloud, syncFromEngine]
+  );
+
+  const handleDeleteSelection = useCallback(() => {
+    engineRef.current!.processKey({ key: 'Backspace' });
+    syncFromEngine();
+  }, [syncFromEngine]);
 
   const handleClearText = useCallback(() => {
     cancelPendingCloud();
@@ -144,7 +174,11 @@ export function App() {
           state={imeState}
           onKeyInput={handleKeyInput}
           onSelectCandidate={handleSelectCandidate}
+          onChangePage={handleChangePage}
           onToggleLanguage={handleToggleLanguage}
+          onSetSelection={handleSetSelection}
+          onInsertText={handleInsertText}
+          onDeleteSelection={handleDeleteSelection}
           onClearText={handleClearText}
           onRunDemo={handleRunDemo}
         />

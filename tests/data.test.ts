@@ -47,9 +47,9 @@ describe('Base IME data files', () => {
     expect(zhDict['ㄐㄧˉ'][0].text).toBe('機');
   });
 
-  it('loads en-dictionary.json with common English words, dev terms, and collision words', () => {
+  it('loads en-dictionary.json with 5,000+ English words, dev terms, and collision words', () => {
     const entries = Object.entries(enDict);
-    expect(entries.length).toBeGreaterThan(150);
+    expect(entries.length).toBeGreaterThanOrEqual(5000);
 
     for (const [word, freq] of entries) {
       expect(word).toBe(word.toLowerCase());
@@ -62,5 +62,9 @@ describe('Base IME data files', () => {
     expect(enDict.fix).toBeGreaterThan(0);
     expect(enDict.bug).toBeGreaterThan(0);
     expect(enDict.u3).toBeGreaterThan(0);
+    expect(enDict.typescript).toBeGreaterThan(0);
+    expect(enDict.refactor).toBeGreaterThan(0);
+    expect(enDict.co).toBeGreaterThan(0);
+    expect(enDict.up).toBeGreaterThan(0);
   });
 });

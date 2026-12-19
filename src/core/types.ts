@@ -52,6 +52,10 @@ export interface LanguageScore {
 export interface CandidateItem {
   text: string;
   bopomofo?: string;
+  /** Exact single/phrase text associated with `bopomofo` for Layer 1.5 homophone memory lookup */
+  memoryText?: string;
+  /** Number of syllables starting at `editingSyllableIndex` that this candidate replaces */
+  spanLength?: number;
   language: InputLanguage;
   score: number;
 }
@@ -66,6 +70,12 @@ export interface CommittedToken {
 
 export interface IMEState {
   committedText: string;               // 已送出至編輯區的完整文字
+  /** Cursor insertion offset in committedText (UTF-16 code units, 0..committedText.length) */
+  cursorIndex: number;
+  /** Selection anchor offset in committedText (equals cursorIndex when no selection) */
+  selectionStart: number;
+  /** Selection end offset in committedText (equals cursorIndex when no selection) */
+  selectionEnd: number;
   lastCommittedToken?: CommittedToken; // 供送出後立即按 Tab 反悔切換
   rawBuffer: string;                   // 當前未送出的原始按鍵緩衝
   activeLanguage: InputLanguage;       // 當前判定語系
@@ -73,8 +83,12 @@ export interface IMEState {
   structureCheck: StructureCheckResult | null;
   languageScore: LanguageScore | null;
   preeditText: string;                 // 游標處顯示的即時組字文字
+  /** Null when editing the whole phrase normally; 0..N-1 when user presses Left/Right inside Chinese preedit */
+  editingSyllableIndex: number | null;
   candidates: CandidateItem[];
   selectedCandidateIndex: number;
+  candidatePage: number;
+  candidatePageSize: number;
   isSelectingCandidate: boolean;       // 是否處於候選字選字模式（按方向鍵展開）
   ghostText?: string;                  // V2 預留欄位（V1 固定為 undefined）
 }

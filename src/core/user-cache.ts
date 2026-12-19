@@ -109,6 +109,8 @@ export class UserAdaptiveCache {
 
   /**
    * Re-ranks Chinese homophone candidates by boosting previously selected words.
+   * Uses `memoryText ?? text` so multi-syllable trailing homophone candidates
+   * (where `text` is full phrase "今天雞" and `memoryText` is "雞") match `recordZhSelection`!
    */
   public rankZhCandidates(candidates: CandidateItem[]): CandidateItem[] {
     if (candidates.length <= 1) {
@@ -116,8 +118,10 @@ export class UserAdaptiveCache {
     }
 
     return [...candidates].sort((a, b) => {
-      const aCount = a.bopomofo ? this.getZhSelectionCount(a.bopomofo, a.text) : 0;
-      const bCount = b.bopomofo ? this.getZhSelectionCount(b.bopomofo, b.text) : 0;
+      const aTarget = a.memoryText ?? a.text;
+      const bTarget = b.memoryText ?? b.text;
+      const aCount = a.bopomofo ? this.getZhSelectionCount(a.bopomofo, aTarget) : 0;
+      const bCount = b.bopomofo ? this.getZhSelectionCount(b.bopomofo, bTarget) : 0;
       if (aCount !== bCount) {
         return bCount - aCount;
       }
